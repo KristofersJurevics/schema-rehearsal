@@ -1,22 +1,41 @@
+import argparse
+import gzip
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 
+def valid_tag(tag):
+    return bool(re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:beta|rc)\.[1-9][0-9]*)?", tag))
+
+
 def main():
-    tag = sys.argv[1]
-    if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag):
-        raise SystemExit("expected a vMAJOR.MINOR.PATCH tag")
+    parser = argparse.ArgumentParser(description="Build a source archive and SBOM without publishing")
+    parser.add_argument("tag")
+    parser.add_argument("--output-dir", type=Path, default=Path("dist"))
+    args = parser.parse_args()
+    tag = args.tag
+    if not valid_tag(tag):
+        raise SystemExit("expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-beta.N / -rc.N")
     name = "schema-rehearsal"
-    target = Path("dist")
+    target = args.output_dir
     target.mkdir(exist_ok=True)
     archive = target / f"{name}-{tag}.tar.gz"
-    subprocess.run(["git", "archive", "--format=tar.gz", f"--prefix={name}-{tag}/",
-                    f"--output={archive}", "HEAD"], check=True)
+    if any((target / filename).exists() for filename in (archive.name, "sbom.cdx.json", "SHA256SUMS")):
+        raise SystemExit("release destination already contains artifacts")
+    # Git fixes tar metadata to the commit; gzip omits wall-clock time and filename.
+    with archive.open("xb") as output:
+        with gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0, compresslevel=9) as compressed:
+            with subprocess.Popen(["git", "archive", "--format=tar", f"--prefix={name}-{tag}/", "HEAD"],
+                                  stdout=subprocess.PIPE) as process:
+                shutil.copyfileobj(process.stdout, compressed)
+                if process.wait():
+                    raise RuntimeError("git archive failed")
     component = {
         "type": "application",
         "bom-ref": name,
@@ -24,9 +43,23 @@ def main():
         "version": tag[1:],
         "licenses": [{"license": {"id": "Apache-2.0"}}],
     }
+    # Track the optional live runtime image; its internal packages need a separate image SBOM.
+    # Resolve the root module when invoked as scripts/release.py.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from runtime_image import BASE_IMAGE as IMAGE, recipe_sha256
+    digest = IMAGE.split("sha256:", 1)[1]
+    image = {"type": "container", "bom-ref": IMAGE, "name": "postgres",
+             "version": "sha256:" + digest, "scope": "optional",
+             "properties": [{"name": "schema-rehearsal:role", "value": "local-runtime-build-base"},
+                            {"name": "schema-rehearsal:recipe-sha256", "value": recipe_sha256()}],
+             "hashes": [{"alg": "SHA-256", "content": digest}]}
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    component["properties"] = [{"name": "schema-rehearsal:source-commit", "value": commit}]
     bom = {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
-           "metadata": {"component": component}, "components": [],
-           "dependencies": [{"ref": name, "dependsOn": []}]}
+           "metadata": {"component": component}, "components": [image],
+           "dependencies": [{"ref": name, "dependsOn": [IMAGE]}]}
+    # The external image is not a bundled dependency and its inventory is incomplete.
+    bom["compositions"] = [{"aggregate": "incomplete", "assemblies": [IMAGE]}]
     sbom = target / "sbom.cdx.json"
     sbom.write_text(json.dumps(bom, indent=2) + "\n", encoding="utf-8")
     with (target / "SHA256SUMS").open("w", encoding="ascii") as checksums:

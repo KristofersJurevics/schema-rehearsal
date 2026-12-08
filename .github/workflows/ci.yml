@@ -10,13 +10,122 @@ jobs:
   tests:
     name: Local tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
+      - name: R15 reproducible beta package and consumer verification
+        run: |
+          one=$(mktemp -d)
+          two=$(mktemp -d)
+          trap 'rm -rf "$one" "$two"' EXIT
+          python3 scripts/release.py v0.1.0-beta.1 --output-dir "$one"
+          python3 scripts/release.py v0.1.0-beta.1 --output-dir "$two"
+          diff -r "$one" "$two"
+          python3 scripts/verify_release.py "$one" --tag v0.1.0-beta.1 --commit "$(git rev-parse HEAD)"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --mount "type=bind,src=$one/sbom.cdx.json,dst=/bom.json,readonly" cyclonedx/cyclonedx-cli@sha256:c9a9886988553e376c8d94e1db337e700c80e297b79fd4d21b915f693a8c8e9d validate --input-file /bom.json --input-format json --input-version v1_6 --fail-on-errors
+      - name: R14 documentation links and executable quickstart
+        run: python3 scripts/check_docs.py
+      - name: Prepare reviewed non-root PostgreSQL runtime
+        shell: bash
+        run: |
+          python3 scripts/prepare_runtime.py | tee runtime-build.txt
+          tail -n 1 runtime-build.txt > runtime-build.json
+          id=$(jq -er '.image_id' runtime-build.json)
+          [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "SR_RUNTIME_IMAGE_ID=$id" >> "$GITHUB_ENV"
+      - name: Scan exact prepared runtime
+        env:
+          TRIVY_LIST_ALL_PKGS: 'true'
+          TRIVY_IMAGE_SRC: docker
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: schema-rehearsal-postgres:local
+          scan-type: image
+          scanners: vuln
+          format: json
+          output: runtime-scan.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: 'false'
+          exit-code: '0'
+          cache: 'false'
+          version: v0.70.0
+      - name: Generate runtime package SBOM
+        env:
+          TRIVY_IMAGE_SRC: docker
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: schema-rehearsal-postgres:local
+          scan-type: image
+          format: cyclonedx
+          output: runtime-sbom.cdx.json
+          exit-code: '0'
+          cache: 'false'
+          skip-setup-trivy: 'true'
+          version: v0.70.0
+      - name: Reject high or critical findings in executable runtime
+        shell: bash
+        run: |
+          test -n "$SR_RUNTIME_IMAGE_ID"
+          trivy --version | tee runtime-scanner.txt
+          sha256sum runtime-scan.json runtime-sbom.cdx.json | tee runtime-checksums.txt
+          python3 scripts/check_image_scan.py runtime-scan.json --runtime-image-id "$SR_RUNTIME_IMAGE_ID" | tee runtime-summary.json
+      - name: Probe all seven scenarios with scanned image ID
+        shell: bash
+        run: python3 scripts/probe_postgres_candidate.py "$SR_RUNTIME_IMAGE_ID" | tee runtime-probe.json
+      - name: Preserve exact runtime evidence
+        if: always() && hashFiles('runtime-build.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: postgres-runtime-acceptance
+          path: |
+            runtime-build.json
+            runtime-scan.json
+            runtime-sbom.cdx.json
+            runtime-scanner.txt
+            runtime-checksums.txt
+            runtime-summary.json
+            runtime-probe.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Run live PostgreSQL acceptance
+        env:
+          SR_RUN_POSTGRES: '1'
+        run: python3 -m unittest discover -s tests -v
+      - name: R12 measured synthetic benchmark corpus
+        run: python3 benchmark_suite.py run --mode all --iterations 20 --repetitions 3
+      - name: R13 clean archive live acceptance
+        run: python3 scripts/acceptance.py --live
+      - name: Workspace contract and parser tests
+        run: node --test tests/workspace.test.cjs
+      - name: Workspace browser acceptance
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 > /tmp/sr-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in {1..50}; do
+            if curl -fsS http://127.0.0.1:8765/tests/workspace-browser.html >/dev/null; then break; fi
+            sleep 0.2
+          done
+          timeout 45 google-chrome --headless --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=15000 --dump-dom http://127.0.0.1:8765/tests/workspace-browser.html > /tmp/sr-browser.html
+          cat /tmp/sr-browser.html
+          grep -F '<p id="result">PASS_WORKSPACE_BROWSER</p>' /tmp/sr-browser.html
       - run: git show --format= --check HEAD
+  archive-platforms:
+    name: Archive acceptance (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - run: python scripts/acceptance.py
   supply-chain:
     name: Dependency and secret checks
     runs-on: ubuntu-24.04
